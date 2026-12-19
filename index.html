@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#080d18" />
+    <meta name="description" content="Aetherfall — draw runes, shape the elements, and duel beneath a twilight sky." />
+    <title>Aetherfall — Spellbound Arena</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body>
+    <div id="game"><canvas id="arena"></canvas></div>
+    <div id="app-ui">
+      <header class="topbar">
+        <div class="brand"><span class="brand-mark">✦</span><div><b>AETHERFALL</b><small>THE SPELLBOUND ARENA</small></div></div>
+        <div class="match-label"><i class="live-dot"></i><span id="mode-label">TRAINING GROUNDS</span><span class="divider">/</span><span id="status-label">SANCTUM ONLINE</span></div>
+        <button class="icon-button" id="menu-button" aria-label="Open menu"><span>☰</span></button>
+      </header>
+
+      <section class="combat-hud">
+        <div class="fighter-card player-card">
+          <div class="portrait portrait-player"><span>✦</span></div>
+          <div class="bars"><div class="fighter-name"><span>VESPER</span><small>ASTRAL WARDEN</small></div><div class="bar hp"><i id="player-hp"></i><em id="player-hp-text">100 / 100</em></div><div class="bar mana"><i id="player-mana"></i><em id="player-mana-text">100 / 100</em></div></div>
+        </div>
+        <div class="versus"><span>✧</span><small>DUEL</small></div>
+        <div class="fighter-card rival-card">
+          <div class="bars"><div class="fighter-name right"><span id="rival-name">THE WAYFINDER</span><small id="rival-subtitle">TRAINING ECHO</small></div><div class="bar hp"><i id="rival-hp"></i><em id="rival-hp-text">100 / 100</em></div><div class="bar mana"><i id="rival-mana"></i><em id="rival-mana-text">100 / 100</em></div></div>
+          <div class="portrait portrait-rival"><span>◇</span></div>
+        </div>
+      </section>
+
+      <div class="left-tools">
+        <button class="glass-button" id="grimoire-button"><span class="button-glyph">✧</span><span>GRIMOIRE</span><kbd>G</kbd><b id="spell-count">03</b></button>
+        <div class="mode-switch"><small>ARENA</small><button data-mode="training" class="mode-option active">Training</button><button data-mode="bot" class="mode-option">Bot duel</button><button data-mode="pvp" class="mode-option">PvP</button></div>
+        <button class="glass-button tiny hidden" id="reset-dummy"><span class="button-glyph">↻</span><span>RESET ECHO</span></button>
+        <button class="glass-button tiny hidden" id="mana-toggle"><span class="button-glyph">∞</span><span>INFINITE MANA</span><i class="toggle-dot"></i></button>
+      </div>
+
+      <div class="right-tools">
+        <div class="objective"><span class="objective-icon">⌖</span><div><small>YOUR FOCUS</small><b id="objective-text">Discover a new rune</b></div></div>
+        <button class="glass-button debug-control" id="debug-toggle"><span class="button-glyph">⌘</span><span>RUNE SIGHT</span><i class="toggle-dot"></i></button>
+        <div class="difficulty hidden" id="difficulty"><small>RIVAL INTELLIGENCE</small><select id="difficulty-select"><option value="easy">Initiate</option><option value="medium" selected>Adept</option><option value="hard">Archmage</option></select></div>
+      </div>
+
+      <div class="cast-hint" id="cast-hint"><span class="mouse-icon">⌁</span><div><b>HOLD RIGHT CLICK</b><small>DRAW A RUNE · RELEASE TO CAST</small></div><span class="hint-divider"></span><kbd>W A S D</kbd><small>MOVE</small></div>
+      <div class="gesture-readout" id="gesture-readout">RUNE SIGHT <b>—</b></div>
+      <div class="toast" id="toast"><span>✧</span><div><small>NEW SPELL DISCOVERED</small><b>Fireball</b></div></div>
+      <div class="damage-layer" id="damage-layer"></div>
+      <div class="mobile-cast hidden" id="mobile-cast">HOLD TO DRAW</div>
+
+      <div class="overlay-screen" id="intro-screen">
+        <div class="intro-card"><div class="crest">✧</div><div class="eyebrow">THE VEIL IS THIN TONIGHT</div><h1>Every spell begins<br />with a <em>single line.</em></h1><p>Trace a shape. Listen for the magic. The old runes remember more than they reveal.</p><button class="primary-button" id="enter-button">ENTER THE SANCTUM <span>→</span></button><div class="intro-foot"><span>✦</span> DRAW TO DISCOVER <i></i> WIELD TO MASTER</div></div>
+        <div class="intro-corner">AETHERFALL<br /><small>NO. 07 — THE TWILIGHT REACH</small></div>
+      </div>
+
+      <div class="modal-backdrop hidden" id="grimoire-modal">
+        <section class="grimoire panel"><header><div><small>YOUR FIELD NOTES</small><h2>The Grimoire</h2></div><button class="close-button" data-close="grimoire-modal">×</button></header><div class="grimoire-tabs"><span>DISCOVERED <b id="book-count">3</b></span><span class="tab-spacer"></span><span>THE LOST ARTS</span></div><div class="spell-grid" id="spell-grid"></div><footer><span>TRACE ANY RUNE IN THE ARENA TO BEGIN</span><button class="subtle-button" id="close-book">RETURN TO ARENA</button></footer></section>
+      </div>
+
+      <div class="modal-backdrop hidden" id="menu-modal">
+        <section class="menu-panel panel"><button class="close-button" data-close="menu-modal">×</button><div class="eyebrow">AETHERFALL SANCTUM</div><h2>Choose your path</h2><p>The arena is yours. Practice, challenge an echo, or seek another mage.</p><div class="menu-actions"><button data-menu-mode="training"><span>01</span><b>Training grounds</b><small>Explore every rune without a clock.</small></button><button data-menu-mode="bot"><span>02</span><b>Challenge an echo</b><small>Face a rival who learns to fight back.</small></button><button data-menu-mode="pvp"><span>03</span><b>Find another mage</b><small>Look for a live connection or duel locally.</small></button></div><button class="subtle-button replay-button" id="replay-tutorial">REPLAY THE LESSON</button></section>
+      </div>
+
+      <div id="tutorial-modal" class="modal-backdrop tutorial-modal hidden">
+        <section class="tutorial-card panel"><button class="close-button" id="skip-tutorial">SKIP ×</button><div class="lesson-mark">✧ <span id="lesson-index">LESSON 01 / 03</span></div><small class="eyebrow">A GESTURE BECOMES A SPELL</small><h2 id="lesson-title">The Ember</h2><p id="lesson-copy">Draw a loop in the air. Close the circle to call a fireball.</p><div class="lesson-rune" id="lesson-rune"><svg viewBox="0 0 100 100"><path d="M50 13 C75 13 88 32 83 55 C78 78 58 89 37 81 C16 73 10 51 20 32 C27 20 39 14 50 13" /></svg></div><div class="lesson-progress"><i></i><i></i><i></i></div><small class="lesson-foot" id="lesson-foot">HOLD RIGHT CLICK · TRACE THE GLOWING RUNE</small></section>
+      </div>
+
+      <div class="modal-backdrop hidden" id="connection-modal"><section class="connection-card panel"><button class="close-button" data-close="connection-modal">×</button><div class="crest small-crest">⌁</div><div class="eyebrow">THE VEIL BETWEEN MAGES</div><h2>Find your rival</h2><p id="connection-copy">No arena relay is connected. You can still test your magic against a local echo.</p><div class="connection-state"><i></i><span id="connection-status">RELAY UNAVAILABLE</span></div><button class="primary-button" id="quick-match">QUICK MATCH <span>→</span></button><div class="room-row"><input id="room-code" maxlength="8" placeholder="PRIVATE ROOM CODE" aria-label="Private room code" /><button id="join-room">JOIN / CREATE</button></div><button class="subtle-button local-button" id="local-duel">DUEL A LOCAL ECHO</button><small class="connection-note">Run the optional WebSocket relay for quick matches and private rooms.</small></section></div>
+      <div class="defeat-overlay hidden" id="defeat-overlay"><div>THE VEIL CLAIMS THE DUEL</div><button class="primary-button" id="rematch-button">RISE AGAIN <span>↻</span></button></div>
+      <div class="tutorial-banner hidden" id="tutorial-banner">LESSON <b>1</b> OF 3 — DRAW THE GLOWING RUNE</div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
