@@ -1,0 +1,336 @@
+// $P point-cloud recognizer (stroke order / direction invariant, multistroke) with aspect-preserving normalisation,
+// two-stage matching (coarse shortlist, full 64-point greedy cloud match with early abandoning) and
+// soft geometric constraints (corners, turning, closure) that separate the confusable rune pairs.
+// Pure module: works in Node and the browser.
+import { DRAW } from '../../shared/constants.js';
+import { RUNE_TEMPLATES, RUNE_IDS } from './templates.js';
+
+const N = DRAW.RESAMPLE;          // 64
+const NC = 16;                    // coarse cloud size
+const COARSE_STRIDE = N / NC;
+const SCORE_SCALE = 0.175;        // distance at which score = e^-1; score(D) = exp(-(D/SCORE_SCALE)^2)
+const STAGE2_RUNES = 5;           // runes (by coarse rank) refined at full resolution
+const STAGE2_PER_RUNE = 2;        // best coarse variants per rune refined
+
+// Soft constraints: feature → [lo, hi, weight]; penalty added to the cloud distance = weight * distance outside [lo, hi].
+// Features: corners (sharp turns), turns (|total turning| / 2π, single stroke), gap (start–end distance, single stroke),
+// straight (chord / path length, single stroke), strokes.
+const CONSTRAINTS = {
+  circle: { corners: [0, 1, 0.05], turns: [0.8, 1.45, 0.12], gap: [0, 0.3, 0.3] },
+  plus: {},
+  line: { corners: [0, 1, 0.05] },
+  zigzag: { corners: [3, 8, 0.03] },
+  lightning: { corners: [1, 4, 0.03] },
+  arrow: {},
+  triangle: { corners: [2, 4, 0.045], turns: [0.7, 1.35, 0.1] },
+  spiral: { corners: [0, 2, 0.04], turns: [1.3, 4, 0.1] },
+  star: { corners: [3, 8, 0.03] },
+  swirl: { corners: [0, 1, 0.05] },
+  v: { corners: [1, 2, 0.04] },
+};
+
+const CORNER_K = 4;                // chord half-window (points) for corner detection
+const CORNER_COS = 0.5;           // cos(turn) below this (turn > 60°) is a sharp corner
+
+export class Recognizer {
+  constructor(templates = RUNE_TEMPLATES) {
+    this.runes = RUNE_IDS.slice();
+    this.runeIndex = new Map(this.runes.map((r, i) => [r, i]));
+    this.n = templates.length;
+    this.tx = new Float64Array(this.n * N);
+    this.ty = new Float64Array(this.n * N);
+    this.cx = new Float64Array(this.n * NC);
+    this.cy = new Float64Array(this.n * NC);
+    this.trune = new Int16Array(this.n);
+    const sx = new Float64Array(N), sy = new Float64Array(N), sid = new Int16Array(N);
+    for (let t = 0; t < this.n; t++) {
+      const tpl = templates[t];
+      this.trune[t] = this.runeIndex.has(tpl.rune) ? this.runeIndex.get(tpl.rune) : -1;
+      this._cloud(tpl.strokes, sx, sy, sid);
+      this.tx.set(sx, t * N); this.ty.set(sy, t * N);
+      for (let k = 0; k < NC; k++) { this.cx[t * NC + k] = sx[k * COARSE_STRIDE + 2]; this.cy[t * NC + k] = sy[k * COARSE_STRIDE + 2]; }
+    }
+    // scratch (no allocations during recognize apart from the result)
+    this.px = new Float64Array(N); this.py = new Float64Array(N); this.pid = new Int16Array(N);
+    this.qx = new Float64Array(NC); this.qy = new Float64Array(NC);
+    this.matched = new Uint8Array(N);
+    this.coarseD = new Float64Array(this.n);
+    this.runeBest = new Float64Array(this.runes.length);
+    this.runeCoarse = new Float64Array(this.runes.length);
+    this.feat = { strokes: 0, corners: 0, turns: NaN, gap: NaN, straight: NaN, abs: 0 };
+    this.sx = new Float64Array(N); this.sy = new Float64Array(N); this.cornerCos = new Float64Array(N);
+  }
+
+  // Resample all strokes together to N equidistant points (no jumps between strokes counted), then
+  // scale uniformly so the longer bbox side is 1 (keeps aspect) and move the centroid to the origin.
+  _cloud(strokes, ox, oy, oid) {
+    let L = 0, first = null, count = 0;
+    for (let s = 0; s < strokes.length; s++) {
+      const st = strokes[s];
+      for (let i = 0; i < st.length; i++) {
+        if (!first) first = st[i];
+        count++;
+        if (i > 0) L += Math.hypot(st[i].x - st[i - 1].x, st[i].y - st[i - 1].y);
+      }
+    }
+    if (!first) { ox.fill(0); oy.fill(0); oid.fill(0); return 0; }
+    if (L < 1e-9) { ox.fill(0); oy.fill(0); oid.fill(0); return 0; }
+    const step = L / (N - 1);
+    let m = 0, D = 0;
+    ox[m] = first.x; oy[m] = first.y; oid[m] = 0; m++;
+    for (let s = 0; s < strokes.length && m < N; s++) {
+      const st = strokes[s];
+      let ax = st.length ? st[0].x : 0, ay = st.length ? st[0].y : 0;
+      for (let i = 1; i < st.length && m < N; i++) {
+        let bx = st[i].x, by = st[i].y;
+        let d = Math.hypot(bx - ax, by - ay);
+        while (d > 1e-12 && D + d >= step && m < N) {
+          const t = (step - D) / d;
+          const qx = ax + (bx - ax) * t, qy = ay + (by - ay) * t;
+          ox[m] = qx; oy[m] = qy; oid[m] = s; m++;
+          ax = qx; ay = qy;
+          d = Math.hypot(bx - ax, by - ay);
+          D = 0;
+        }
+        D += d;
+        ax = bx; ay = by;
+      }
+    }
+    const lastStroke = strokes.length - 1;
+    const lst = strokes[lastStroke];
+    const lp = lst.length ? lst[lst.length - 1] : first;
+    while (m < N) { ox[m] = lp.x; oy[m] = lp.y; oid[m] = lastStroke; m++; }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, cxs = 0, cys = 0;
+    for (let i = 0; i < N; i++) {
+      if (ox[i] < x0) x0 = ox[i]; if (ox[i] > x1) x1 = ox[i];
+      if (oy[i] < y0) y0 = oy[i]; if (oy[i] > y1) y1 = oy[i];
+    }
+    const scale = Math.max(x1 - x0, y1 - y0) || 1;
+    for (let i = 0; i < N; i++) { ox[i] = (ox[i] - x0) / scale; oy[i] = (oy[i] - y0) / scale; cxs += ox[i]; cys += oy[i]; }
+    cxs /= N; cys /= N;
+    for (let i = 0; i < N; i++) { ox[i] -= cxs; oy[i] -= cys; }
+    return count;
+  }
+
+  // Greedy cloud distance (weighted mean point distance) of cloud a→b of size n; early abandon above `limit`.
+  _greedy(ax, ay, aoff, bx, by, boff, n, limit) {
+    const matched = this.matched;
+    const stepStart = Math.max(1, Math.floor(Math.pow(n, 0.5)));
+    const wsum = n;
+    let best = limit * wsum;
+    for (let start = 0; start < n; start += stepStart) {
+      matched.fill(0, 0, n);
+      let sum = 0;
+      let i = start;
+      do {
+        const px = ax[aoff + i], py = ay[aoff + i];
+        let min = 1e9, idx = -1;
+        for (let j = 0; j < n; j++) {
+          if (matched[j]) continue;
+          const dx = px - bx[boff + j], dy = py - by[boff + j];
+          const d = dx * dx + dy * dy;
+          if (d < min) { min = d; idx = j; }
+        }
+        matched[idx] = 1;
+        sum += Math.sqrt(min);
+        if (sum >= best) break;
+        i = (i + 1) % n;
+      } while (i !== start);
+      if (sum < best) best = sum;
+    }
+    return best / wsum;
+  }
+
+  _cloudDist(ax, ay, aoff, bx, by, boff, n, limit) {
+    const d1 = this._greedy(ax, ay, aoff, bx, by, boff, n, limit);
+    const d2 = this._greedy(bx, by, boff, ax, ay, aoff, n, Math.min(limit, d1));
+    return d1 < d2 ? d1 : d2;
+  }
+
+  // Geometry features of the normalised cloud (px,py,pid): sharp corners, total turning, closure gap, straightness.
+  _features(strokesCount) {
+    const px = this.px, py = this.py, pid = this.pid, f = this.feat, sx = this.sx, sy = this.sy;
+    f.strokes = strokesCount;
+    // 5-tap smoothing inside each stroke (kills pointer jitter without flattening real corners)
+    for (let i = 0; i < N; i++) {
+      let a = 0, b = 0, w = 0;
+      for (let j = i - 2; j <= i + 2; j++) {
+        if (j < 0 || j >= N || pid[j] !== pid[i]) continue;
+        const k = 3 - Math.abs(j - i);
+        a += px[j] * k; b += py[j] * k; w += k;
+      }
+      sx[i] = a / w; sy[i] = b / w;
+    }
+    const K = CORNER_K;
+    const cs = this.cornerCos;
+    for (let i = 0; i < N; i++) {
+      cs[i] = 1;
+      if (i < K || i >= N - K || pid[i - K] !== pid[i + K]) continue;
+      const ax = sx[i] - sx[i - K], ay = sy[i] - sy[i - K], bx = sx[i + K] - sx[i], by = sy[i + K] - sy[i];
+      const m = Math.hypot(ax, ay) * Math.hypot(bx, by);
+      if (m > 1e-9) cs[i] = (ax * bx + ay * by) / m;
+    }
+    let corners = 0, last = -99, turn = 0, plen = 0, prev = 0, have = false;
+    for (let i = 0; i < N; i++) {
+      if (cs[i] < CORNER_COS) {
+        let isMin = true;
+        for (let j = i - K; j <= i + K; j++) if (j >= 0 && j < N && j !== i && cs[j] < cs[i]) { isMin = false; break; }
+        if (isMin && i - last > K) { corners++; last = i; }
+      }
+      if (i > 0 && pid[i - 1] === pid[i]) {
+        const dx = sx[i] - sx[i - 1], dy = sy[i] - sy[i - 1];
+        plen += Math.hypot(dx, dy);
+        const ang = Math.atan2(dy, dx);
+        if (have) {
+          let d = ang - prev;
+          if (d > Math.PI) d -= 2 * Math.PI; else if (d < -Math.PI) d += 2 * Math.PI;
+          turn += d;
+        }
+        prev = ang; have = true;
+      }
+    }
+    // total absolute turning from 2-step chords (halved: every corner is seen by two overlapping chord pairs)
+    let abs2 = 0;
+    for (let i = 2; i < N - 2; i++) {
+      if (pid[i - 2] !== pid[i + 2]) continue;
+      const a1 = Math.atan2(sy[i] - sy[i - 2], sx[i] - sx[i - 2]), a2 = Math.atan2(sy[i + 2] - sy[i], sx[i + 2] - sx[i]);
+      let d = a2 - a1;
+      if (d > Math.PI) d -= 2 * Math.PI; else if (d < -Math.PI) d += 2 * Math.PI;
+      abs2 += Math.abs(d);
+    }
+    f.corners = corners; f.abs = abs2 / 2 / (2 * Math.PI);
+    if (strokesCount === 1) {
+      f.turns = Math.abs(turn) / (2 * Math.PI);
+      f.gap = Math.hypot(sx[0] - sx[N - 1], sy[0] - sy[N - 1]);
+      f.straight = plen > 1e-9 ? f.gap / plen : 1;
+    } else { f.turns = NaN; f.gap = NaN; f.straight = NaN; }
+    return f;
+  }
+  _penalty(runeId, f) {
+    const c = process.env.NOCON ? null : CONSTRAINTS[runeId];
+    if (!c) return 0;
+    let p = 0;
+    for (const key in c) {
+      const v = f[key];
+      if (v !== v) continue;
+      const [lo, hi, w] = c[key];
+      if (v < lo) p += (lo - v) * w; else if (v > hi) p += (v - hi) * w;
+    }
+    return p;
+  }
+
+  // Features of a drawing (for tuning / debugging).
+  features(strokes) {
+    const cnt = this._cloud(strokes, this.px, this.py, this.pid);
+    if (!cnt) return null;
+    const f = this._features(strokes.filter((s) => s.length).length);
+    return { strokes: f.strokes, corners: f.corners, turns: f.turns, gap: f.gap, straight: f.straight, abs: f.abs };
+  }
+
+  recognize(strokes) {
+    let length = 0, pts = 0, nz = 0;
+    if (strokes && strokes.length) {
+      for (let s = 0; s < strokes.length; s++) {
+        const st = strokes[s];
+        if (!st || !st.length) continue;
+        nz++;
+        pts += st.length;
+        for (let i = 1; i < st.length; i++) length += Math.hypot(st[i].x - st[i - 1].x, st[i].y - st[i - 1].y);
+      }
+    }
+    const tooShort = length < DRAW.MIN_STROKE_PX;
+    const zero = () => ({ rune: null, score: 0, top: this.runes.slice(0, 3).map((r) => ({ rune: r, score: 0 })), length, tooShort });
+    if (!pts || !(length > 1e-6) || length !== length) return zero();
+    if (tooShort) return zero();
+    // drop empty strokes so stroke ids stay contiguous
+    const use = nz === strokes.length ? strokes : strokes.filter((s) => s && s.length);
+    for (const st of use) for (const p of st) if (p.x !== p.x || p.y !== p.y) return zero();
+    this._cloud(use, this.px, this.py, this.pid);
+    const f = this._features(use.length);
+
+    // stage 1: coarse shortlist
+    const { qx, qy, runeCoarse, coarseD, cx, cy, trune } = this;
+    for (let k = 0; k < NC; k++) { qx[k] = this.px[k * COARSE_STRIDE + 2]; qy[k] = this.py[k * COARSE_STRIDE + 2]; }
+    runeCoarse.fill(1e9);
+    for (let t = 0; t < this.n; t++) {
+      const r = trune[t];
+      const d = this._coarse(t);
+      coarseD[t] = d;
+      if (d < runeCoarse[r]) runeCoarse[r] = d;
+    }
+    // choose the best runes by coarse distance (penalised) then best variants of each
+    const R = this.runes.length;
+    const rankRune = new Array(R);
+    for (let r = 0; r < R; r++) rankRune[r] = r;
+    rankRune.sort((a, b) => (runeCoarse[a] + this._penalty(this.runes[a], f)) - (runeCoarse[b] + this._penalty(this.runes[b], f)));
+    const runeBest = this.runeBest;
+    runeBest.fill(Infinity);
+    let limit = Infinity;
+    const nRunes = Math.min(STAGE2_RUNES, R);
+    for (let k = 0; k < nRunes; k++) {
+      const r = rankRune[k];
+      const id = this.runes[r];
+      const pen = this._penalty(id, f);
+      // best coarse variants of this rune
+      let b1 = -1, b2 = -1;
+      for (let t = 0; t < this.n; t++) {
+        if (trune[t] !== r) continue;
+        if (b1 < 0 || coarseD[t] < coarseD[b1]) { b2 = b1; b1 = t; } else if (b2 < 0 || coarseD[t] < coarseD[b2]) b2 = t;
+      }
+      let best = Infinity;
+      const cand = STAGE2_PER_RUNE >= 2 ? [b1, b2] : [b1];
+      for (const t of cand) {
+        if (t < 0) continue;
+        const lim = Math.min(best, Math.max(limit - pen, 0.0001));
+        const d = this._cloudDist(this.px, this.py, 0, this.tx, this.ty, t * N, N, lim === Infinity ? 1e9 : lim);
+        if (d < best) best = d;
+      }
+      runeBest[r] = best + pen;
+      if (k >= 2) { // keep the third-best as the abandon limit so hopeless runes cost little
+        let a = Infinity, b = Infinity, c = Infinity;
+        for (let q = 0; q <= k; q++) {
+          const v = runeBest[rankRune[q]];
+          if (v < a) { c = b; b = a; a = v; } else if (v < b) { c = b; b = v; } else if (v < c) c = v;
+        }
+        limit = c;
+      }
+    }
+    const order = [];
+    for (let k = 0; k < nRunes; k++) { const r = rankRune[k]; if (runeBest[r] < Infinity) order.push(r); }
+    order.sort((a, b) => runeBest[a] - runeBest[b]);
+    const top = [];
+    for (let k = 0; k < 3 && k < order.length; k++) {
+      const d = runeBest[order[k]];
+      top.push({ rune: this.runes[order[k]], score: Math.exp(-(d / SCORE_SCALE) * (d / SCORE_SCALE)) });
+    }
+    for (let r = 0; top.length < 3 && r < R; r++) if (!top.some((t) => t.rune === this.runes[r])) top.push({ rune: this.runes[r], score: 0 });
+    const score = top[0].score;
+    return { rune: score >= DRAW.CONFIDENCE ? top[0].rune : null, score, top, length, tooShort: false };
+  }
+
+  _coarse(t) {
+    const { qx, qy, cx, cy } = this;
+    const n = NC, off = t * NC;
+    const matched = this.matched;
+    let best = 1e9;
+    for (let start = 0; start < n; start += 4) {
+      matched.fill(0, 0, n);
+      let sum = 0;
+      for (let c = 0; c < n; c++) {
+        const i = (start + c) % n;
+        let min = 1e9, idx = 0;
+        for (let j = 0; j < n; j++) {
+          if (matched[j]) continue;
+          const dx = qx[i] - cx[off + j], dy = qy[i] - cy[off + j];
+          const d = dx * dx + dy * dy;
+          if (d < min) { min = d; idx = j; }
+        }
+        matched[idx] = 1;
+        sum += Math.sqrt(min);
+        if (sum >= best) break;
+      }
+      if (sum < best) best = sum;
+    }
+    return best / n;
+  }
+}
