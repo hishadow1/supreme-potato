@@ -1,0 +1,23 @@
+{
+  "name": "rune-duel",
+  "version": "1.0.0",
+  "description": "RUNE DUEL - first-person 3D PvP spellcasting by drawing runes. Browser client + authoritative Socket.IO server.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node tools/static-server.mjs",
+    "check": "node tools/check-layout.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "socket.io": "4.8.1"
+  },
+  "devDependencies": {
+    "puppeteer-core": "24.10.0",
+    "socket.io-client": "4.8.1"
+  },
+  "license": "MIT"
+}
