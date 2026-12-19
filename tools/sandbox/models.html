@@ -1,0 +1,180 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>models sandbox</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<script type="importmap">{"imports":{"three":"../../vendor/three.module.js","three/addons/":"../../vendor/addons/"}}</script>
+<style>html,body{margin:0;height:100%;background:#0d0b2a;overflow:hidden}canvas{display:block;width:100%;height:100%}
+#hud{position:fixed;left:8px;top:8px;color:#fff;font:12px monospace;text-shadow:0 1px 2px #000;white-space:pre}</style></head>
+<body><canvas id="c"></canvas><div id="hud"></div>
+<script type="module">
+// Model sandbox. ?view=arena|overview|wizards|dummies|fp|orb|all  &tier=low|med|high  &basic=1 (no Gfx, simple lights)
+// &stub=1 (stub materials) &draw=1 (fp draw pose) &move=1 &cast=1 &anim=death|hit &team=1 &t=seconds &cam=x,y,z,tx,ty,tz
+import * as THREE from 'three';
+import { QUALITY, PALETTE, WIZARD_COLORS, PLAYER } from '../../shared/constants.js';
+import { SPAWNS, TRAINING } from '../../shared/arena-layout.js';
+
+const q = new URLSearchParams(location.search);
+const view = q.get('view') || 'arena';
+const tier = QUALITY[q.get('tier') || 'high'];
+const hud = document.getElementById('hud');
+const log = (...a) => console.log(...a);
+
+async function exists(url) { try { const r = await fetch(url, { method: 'HEAD' }); return r.ok; } catch (e) { return false; } }
+const useGfx = !q.get('basic') && !q.get('stub') && await exists('../../js/gfx/renderer.js');
+const canvas = document.getElementById('c');
+let gfx = null, mats, scene, camera, renderer;
+if (useGfx) {
+  const { Gfx } = await import('../../js/gfx/renderer.js');
+  const { EventBus } = await import('../../js/core/bus.js');
+  gfx = new Gfx(canvas, new EventBus(), { settings: { quality: q.get('tier') || 'high', fov: 78 } });
+  await gfx.init();
+  mats = gfx.mats; scene = gfx.scene; camera = gfx.camera; renderer = gfx.renderer;
+  log('using real Gfx');
+} else {
+  const realMats = !q.get('stub') && await exists('../../js/gfx/materials.js');
+  const { Materials } = realMats ? await import('../../js/gfx/materials.js') : await import('./models-mats-stub.js');
+  log('materials:', realMats ? 'real' : 'stub');
+  mats = new Materials();
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, tier.dprMax));
+  renderer.setSize(innerWidth, innerHeight, false);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  renderer.shadowMap.enabled = tier.shadows;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x2b2160);
+  scene.fog = new THREE.Fog(PALETTE.fog, 45, 230);
+  const hemi = new THREE.HemisphereLight(PALETTE.hemiSky, PALETTE.hemiGround, 1.1);
+  const sun = new THREE.DirectionalLight(PALETTE.keyLight, 2.6);
+  sun.position.set(26, 38, 18);
+  sun.castShadow = tier.shadows;
+  sun.shadow.mapSize.set(tier.shadowMapSize, tier.shadowMapSize);
+  Object.assign(sun.shadow.camera, { left: -32, right: 32, top: 32, bottom: -32, near: 5, far: 100 });
+  sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.04;
+  scene.add(hemi, sun);
+  camera = new THREE.PerspectiveCamera(78, innerWidth / innerHeight, 0.05, 400);
+  camera.rotation.order = 'YXZ';
+  scene.add(camera);
+  addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+}
+
+const updaters = [];
+const timings = {};
+const t0 = performance.now();
+const mod = async (name) => { try { return await import(name); } catch (e) { console.warn('missing module', name, e.message); return null; } };
+
+// ---- arena
+let arena = null;
+if (!['wizards', 'dummies', 'orb'].includes(view) || q.get('arena')) {
+  const { buildArena } = await import('../../js/models/arena.js');
+  const s = performance.now();
+  arena = buildArena(mats, tier);
+  timings.arenaBuildMs = Math.round(performance.now() - s);
+  scene.add(arena.object);
+  updaters.push((dt, t) => arena.update(dt, t));
+  for (const l of arena.lights) {
+    if (gfx) { const h = gfx.lights.acquire(l.color, l.intensity, l.distance); if (h) h.setPosition(l.x, l.y, l.z); }
+    else { const pl = new THREE.PointLight(l.color, l.intensity, l.distance, 1.6); pl.position.set(l.x, l.y, l.z); scene.add(pl); }
+  }
+  window.__arena = arena;
+} else {
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(30, 48).rotateX(-Math.PI / 2), mats.toon({ color: 0x6f6a8c }));
+  floor.receiveShadow = true; scene.add(floor);
+}
+
+const eye = PLAYER.EYE;
+function setCam(x, y, z, tx, ty, tz) { camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); }
+
+// ---- wizards / dummies / orb / fp
+const objs = {};
+if (view === 'wizards' || view === 'all') {
+  const m = await mod('../../js/models/wizard.js');
+  if (m) {
+    objs.wizards = WIZARD_COLORS.slice(0, 3).map((c, i) => {
+      const w = m.createWizard(mats, c);
+      if (view === 'wizards') w.object.position.set((i - 1) * 2.2, 0, 0);
+      else { const s = SPAWNS[[3, 5, 8][i]]; w.object.position.set(s.x * 0.5, 0, s.z * 0.5); w.object.rotation.y = s.yaw; }
+      scene.add(w.object);
+      return w;
+    });
+    if (q.get('team')) objs.wizards[1].setTeamColor(0x4fa8ff);
+    updaters.push((dt, t) => objs.wizards.forEach((w, i) => {
+      w.update(dt, { speed: i === 2 ? 4 : 0, casting: false, alive: true, hp01: 1 });
+      if (q.get('cast') === '1' && Math.floor(t * 0.7 + i) !== Math.floor(t * 0.7 + i - dt * 0.7)) w.playCast(i === 0 ? 0xff7a2a : i === 1 ? 0x6fe38a : 0x7fd8ff);
+      if (q.get('anim') === 'death') { const ph = (t + i * 1.3) % 6; if (ph < dt) w.playDeath(); if (ph > 3 && ph - 3 < dt) w.playRespawn(); }
+      if (q.get('anim') === 'hit' && Math.floor(t * 0.8 + i * 0.3) !== Math.floor(t * 0.8 + i * 0.3 - dt * 0.8)) w.playHit();
+    }));
+    window.__wizards = objs.wizards;
+  }
+}
+if (view === 'dummies' || view === 'all') {
+  const m = await mod('../../js/models/dummy.js');
+  if (m) {
+    const kinds = ['static', 'moving', 'shielding', 'attacker'];
+    objs.dummies = kinds.map((k, i) => {
+      const d = m.createDummy(mats, { behavior: k });
+      if (view === 'dummies') d.object.position.set((i - 1.5) * 2.3, 0, 0);
+      else { const s = TRAINING.dummySlots[i]; d.object.position.set(s.x, 0, s.z); }
+      scene.add(d.object);
+      return d;
+    });
+    updaters.push((dt, t) => objs.dummies.forEach((d, i) => {
+      d.update(dt, { alive: true, hp01: 1 });
+      if (q.get('anim') === 'hit' && Math.floor(t * 0.8 + i * 0.3) !== Math.floor(t * 0.8 + i * 0.3 - dt * 0.8)) d.playHit(0.6, -0.8);
+      if (q.get('anim') === 'death') { const ph = (t + i * 1.3) % 6; if (ph < dt) d.playDeath(); if (ph > 3 && ph - 3 < dt) d.playRespawn(); }
+    }));
+    window.__dummies = objs.dummies;
+  }
+}
+if (view === 'orb' || view === 'all') {
+  const m = await mod('../../js/models/guide-orb.js');
+  if (m) {
+    const o = m.createGuideOrb(mats);
+    if (view === 'orb') o.object.position.set(0, 1.6, 0);
+    else o.object.position.set(TRAINING.guideOrb.x, TRAINING.guideOrb.y, TRAINING.guideOrb.z);
+    scene.add(o.object);
+    updaters.push((dt, t) => { o.update(dt, t); });
+    window.__orb = o;
+  }
+}
+let rig = null;
+if (view === 'fp' || view === 'all') {
+  const m = await mod('../../js/models/fp-rig.js');
+  if (m) {
+    rig = new m.FirstPersonRig(mats);
+    camera.add(rig.object);
+    const draw = q.get('draw') === '1';
+    updaters.push((dt, t) => {
+      rig.update(dt, { move01: q.get('move') ? 1 : 0, drawing: draw, drawX: draw ? Math.sin(t * 2) * 0.5 : 0, drawY: draw ? Math.cos(t * 1.3) * 0.3 : 0, time: t });
+      if (q.get('cast') === '1' && Math.floor(t * 0.8) !== Math.floor(t * 0.8 - dt * 0.8)) rig.castRecoil(1, 0xff7a2a);
+    });
+    window.__rig = rig;
+  }
+}
+
+// ---- cameras
+const tt = Number(q.get('t') || 0);
+if (view === 'arena' || view === 'fp' || view === 'all') { const s = SPAWNS[0]; setCam(s.x, eye, s.z, 0, 1.4, 0); }
+else if (view === 'overview') setCam(0, 34, 46, 0, -2, 0);
+else if (view === 'wizards') setCam(0, 1.7, 5.2, 0, 1.2, 0);
+else if (view === 'dummies') setCam(0, 1.6, 5.6, 0, 1.0, 0);
+else if (view === 'orb') setCam(0, 1.7, 2.6, 0, 1.6, 0);
+if (q.get('cam')) { const a = q.get('cam').split(',').map(Number); setCam(a[0], a[1], a[2], a[3], a[4], a[5]); }
+
+// ---- loop
+if (!gfx) renderer.compile(scene, camera);
+timings.setupMs = Math.round(performance.now() - t0);
+let last = performance.now(), time = tt, frames = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt; frames++;
+  if (gfx) gfx.update(dt); else mats.uniforms.uTime.value = time;
+  for (const u of updaters) u(dt, time);
+  let i;
+  if (gfx) { gfx.render(dt); i = { calls: gfx.stats.drawCalls, triangles: gfx.stats.triangles }; }
+  else { renderer.info.reset(); renderer.render(scene, camera); i = renderer.info.render; }
+  window.__stats = { calls: i.calls, triangles: i.triangles, ...timings, frames, geometries: renderer.info.memory.geometries };
+  if (frames % 15 === 0) hud.textContent = `${view} tier=${tier.name}\ncalls ${i.calls}  tris ${(i.triangles / 1000).toFixed(1)}k\n` + JSON.stringify(timings);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
