@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>gfx sandbox</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<script type="importmap">{"imports":{"three":"../../vendor/three.module.js","three/addons/":"../../vendor/addons/"}}</script>
+<style>
+html,body{margin:0;height:100%;background:#120d2a;overflow:hidden;font:12px/1.4 ui-monospace,Menlo,monospace;color:#fde9c3}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;left:8px;top:8px;background:rgba(10,6,30,.55);padding:6px 8px;border-radius:6px;white-space:pre;pointer-events:none}
+#btns{position:fixed;left:8px;bottom:8px;display:flex;flex-wrap:wrap;gap:4px;max-width:96vw}
+button{background:#3a2a6a;color:#fde9c3;border:1px solid #f2c46d;border-radius:5px;padding:4px 8px;font:inherit;cursor:pointer}
+</style></head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">…</div>
+<div id="btns"></div>
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/BufferGeometryUtils.js';
+import { EventBus } from '../../js/core/bus.js';
+import { Profile } from '../../js/core/storage.js';
+import { Gfx } from '../../js/gfx/renderer.js';
+import { PALETTE } from '../../shared/constants.js';
+import { makeRng } from '../../shared/math.js';
+
+const params = new URLSearchParams(location.search);
+const bus = new EventBus();
+Profile.load();
+if (params.get('tier')) Profile.settings.quality = params.get('tier');
+const gfx = new Gfx(document.getElementById('c'), bus, Profile);
+window.gfx = gfx; window.bus = bus;
+bus.on('quality:changed', (e) => console.log('quality:changed', JSON.stringify(e)));
+await gfx.init();
+
+const { mats, scene } = gfx;
+const rng = makeRng(7);
+const col = (hex) => new THREE.Color(hex);
+
+// paint vertex colours: vertical gradient + AO near the bottom
+function paint(geo, top, bottom, aoBelow = 0.0, aoStrength = 0.5) {
+  const pos = geo.attributes.position;
+  geo.computeBoundingBox();
+  const y0 = geo.boundingBox.min.y, y1 = geo.boundingBox.max.y;
+  const c = new Float32Array(pos.count * 3);
+  const a = col(top), b = col(bottom), t = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const k = (pos.getY(i) - y0) / Math.max(1e-4, y1 - y0);
+    t.copy(b).lerp(a, k);
+    const ao = 1 - aoStrength * Math.max(0, 1 - k / Math.max(0.01, aoBelow || 0.0001)) * (aoBelow > 0 ? 1 : 0);
+    c[i * 3] = t.r * ao; c[i * 3 + 1] = t.g * ao; c[i * 3 + 2] = t.b * ao;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(c, 3));
+  return geo;
+}
+const place = (g, x, y, z, rx = 0, ry = 0, rz = 0, s = 1) => {
+  const m = new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)), new THREE.Vector3(s, s, s));
+  return g.clone().applyMatrix4(m);
+};
+
+// island: lathe profile (grass top, rocky taper)
+const prof = [[0, -9], [4, -7], [9, -3.4], [14, -1.2], [20, -0.35], [24, -0.12], [26, 0], [0, 0]].map(([x, y]) => new THREE.Vector2(x, y));
+let island = new THREE.LatheGeometry(prof, 48);
+{
+  const pos = island.attributes.position; const c = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i), r = Math.hypot(pos.getX(i), pos.getZ(i));
+    let k = col(PALETTE.earth);
+    if (y > -0.5) k = col(PALETTE.grass).lerp(col(PALETTE.moss), Math.min(1, r / 28) + (Math.sin(pos.getX(i) * 0.9) * Math.cos(pos.getZ(i) * 0.8)) * 0.12);
+    else k = col(PALETTE.earth).lerp(col(PALETTE.stoneDark), Math.min(1, -y / 9));
+    c[i * 3] = k.r; c[i * 3 + 1] = k.g; c[i * 3 + 2] = k.b;
+  }
+  island.setAttribute('color', new THREE.BufferAttribute(c, 3));
+}
+const islandMesh = new THREE.Mesh(island, mats.toon({ vertexColors: true, rim: 0.2 }));
+islandMesh.receiveShadow = true; islandMesh.castShadow = true;
+scene.add(islandMesh);
+
+// stone ruins merged into one mesh
+const parts = [];
+for (let i = 0; i < 6; i++) {
+  const a = (i / 6) * Math.PI * 2 + 0.3, h = i % 2 ? 3.1 : 6.2;
+  const g = paint(new THREE.CylinderGeometry(0.7, 0.9, h, 10, 4), PALETTE.stoneWarm, PALETTE.stoneDark, 0.25, 0.6);
+  parts.push(place(g, Math.cos(a) * 12, h / 2, Math.sin(a) * 12));
+  const cap = paint(new THREE.CylinderGeometry(1.0, 0.8, 0.4, 10), PALETTE.stone, PALETTE.stoneDark, 0.5, 0.2);
+  parts.push(place(cap, Math.cos(a) * 12, h + 0.15, Math.sin(a) * 12));
+  const base = paint(new THREE.CylinderGeometry(1.2, 1.35, 0.45, 10), PALETTE.stoneDark, PALETTE.stoneDark, 0, 0);
+  parts.push(place(base, Math.cos(a) * 12, 0.2, Math.sin(a) * 12));
+}
+const arch = paint(new THREE.TorusGeometry(3.2, 0.55, 8, 20, Math.PI), PALETTE.stoneWarm, PALETTE.stone, 0.0, 0);
+parts.push(place(arch, 0, 3.0, -17));
+for (const sx of [-3.2, 3.2]) parts.push(place(paint(new THREE.CylinderGeometry(0.6, 0.75, 3.0, 9), PALETTE.stoneWarm, PALETTE.stoneDark, 0.3, 0.5), sx, 1.5, -17));
+const ruins = new THREE.Mesh(mergeGeometries(parts), mats.toon({ vertexColors: true, rim: 0.4 }));
+ruins.castShadow = true; ruins.receiveShadow = true; scene.add(ruins);
+
+// grass tufts with sway (instanced cones)
+const tuft = paint(new THREE.ConeGeometry(0.1, 0.6, 4, 3), 0xa6dd6a, PALETTE.moss, 0.4, 0.3);
+tuft.translate(0, 0.35, 0);
+const grass = new THREE.InstancedMesh(tuft, mats.toon({ vertexColors: true, sway: 0.18, swayHeight: 0.7, rim: 0.3, side: THREE.DoubleSide }), 900);
+{
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), e = new THREE.Euler();
+  for (let i = 0; i < 900; i++) {
+    const a = rng() * Math.PI * 2, r = Math.sqrt(rng()) * 24;
+    p.set(Math.cos(a) * r, 0, Math.sin(a) * r);
+    e.set(0, rng() * 6, 0); q.setFromEuler(e); const k = 0.4 + rng() * 0.5; s.set(k, k * (0.8 + rng() * 0.8), k);
+    m.compose(p, q, s); grass.setMatrixAt(i, m);
+  }
+}
+grass.receiveShadow = true; scene.add(grass);
+
+// crystals
+const crystalGeo = new THREE.OctahedronGeometry(0.5, 0); crystalGeo.scale(0.7, 1.9, 0.7); crystalGeo.translate(0, 0.9, 0);
+const cr = [];
+for (let i = 0; i < 7; i++) {
+  const a = rng() * 6.28, r = 0.2 + rng() * 0.9, h = 0.7 + rng() * 1.2;
+  cr.push(place(crystalGeo, Math.cos(a) * r, 0, Math.sin(a) * r, (rng() - 0.5) * 0.7, rng() * 6, (rng() - 0.5) * 0.7, h));
+}
+const cluster = new THREE.Mesh(mergeGeometries(cr), mats.crystal({ color: PALETTE.crystal, intensity: 1.6 }));
+cluster.position.set(-6.5, 0, -5); scene.add(cluster);
+const cluster2 = new THREE.Mesh(cluster.geometry, mats.crystal({ color: PALETTE.crystalPink, intensity: 1.6 }));
+cluster2.position.set(7.5, 0, -7); cluster2.scale.setScalar(1.3); scene.add(cluster2);
+
+// rune circle
+const runeMesh = new THREE.Mesh(new THREE.PlaneGeometry(9, 9), mats.rune({ color: PALETTE.rune, intensity: 2.4 }));
+runeMesh.rotation.x = -Math.PI / 2; runeMesh.position.y = 0.04; scene.add(runeMesh);
+
+// water + lava pools
+const water = new THREE.Mesh(new THREE.CircleGeometry(3.4, 40), mats.water({ color: 0x3b8fd0 }));
+water.rotation.x = -Math.PI / 2; water.position.set(-10, 0.05, 6); scene.add(water);
+const lava = new THREE.Mesh(new THREE.CircleGeometry(3, 40), mats.lava({ color: 0xff6a1a }));
+lava.rotation.x = -Math.PI / 2; lava.position.set(10, 0.05, 6); scene.add(lava);
+
+// wizard-ish dummy with cloth sway
+const robeGeo = paint(new THREE.CylinderGeometry(0.28, 0.62, 1.6, 12, 6, true), 0x7a4fd0, 0x3a2470, 0.5, 0.45);
+robeGeo.translate(0, 0.8, 0);
+const robe = new THREE.Mesh(robeGeo, mats.toon({ vertexColors: true, sway: 0.1, swayHeight: 1.6, rim: 0.6, rimColor: 0xb7a0ff, side: THREE.DoubleSide }));
+robe.position.set(2.2, 0.0, -2); robe.castShadow = true; scene.add(robe);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 10), mats.toon({ color: PALETTE.skin, rim: 0.3 }));
+head.position.set(2.2, 1.85, -2); scene.add(head);
+const hat = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.8, 12), mats.toon({ color: 0x5a35b0, rim: 0.5, rimColor: 0xb7a0ff }));
+hat.position.set(2.2, 2.3, -2); hat.castShadow = true; scene.add(hat);
+
+// HDR glow orbs + soft sprites (bloom demo)
+const orbs = [];
+const orbDefs = [[0xff7a2a, 5, -2, 1.5, 3.5], [0x6ad8ff, 4, 0.5, 2.3, 3.5], [0x8cff7a, 3.5, 4, 1.4, 3], [0xff5ad8, 4, -4.4, 2.6, 1]];
+for (const [c, i, x, y, z] of orbDefs) {
+  const o = new THREE.Mesh(new THREE.SphereGeometry(0.28, 20, 14), mats.glow({ color: c, intensity: i }));
+  o.position.set(x, y, z);
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: mats.textures.soft, color: c, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: 0.7, fog: false }));
+  halo.scale.setScalar(2.2);
+  o.add(halo); scene.add(o); orbs.push(o);
+}
+const sparkle = new THREE.Sprite(mats.glow({ color: 0xfff0c0, intensity: 3, map: mats.textures.spark, unique: true }));
+sparkle.scale.setScalar(1.4); sparkle.position.set(0, 2.8, 2); scene.add(sparkle);
+
+// a ribbon of glow tube (trail look)
+const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3([new THREE.Vector3(-4, 1, 6), new THREE.Vector3(-2, 2.2, 5), new THREE.Vector3(1, 1.2, 5.6), new THREE.Vector3(3, 2.4, 5)]), 40, 0.06, 6), mats.glow({ color: 0xffd36a, intensity: 3.5 }));
+scene.add(tube);
+
+// static lights (lanterns) + a pooled dynamic light
+const lanternGeo = new THREE.SphereGeometry(0.16, 10, 8);
+const L = [[0xffb35c, -8, 2.2, -2], [0xffb35c, 8, 2.2, -1]];
+for (const [c, x, y, z] of L) {
+  const m = new THREE.Mesh(lanternGeo, mats.glow({ color: c, intensity: 3 }));
+  m.position.set(x, y, z); scene.add(m);
+  gfx.lights.addStatic(c, 2.2, 11, x, y, z);
+}
+const dyn = gfx.lights.acquire(0xff7a2a, 3, 10);
+
+// camera
+const cam = gfx.camera;
+let t = 0, shown = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - (frame.last || now)) / 1000); frame.last = now;
+  t += dt;
+  if (!window.__freeze) {
+    cam.position.set(Math.sin(t * 0.15) * 3, 4.2, 15 + Math.cos(t * 0.15) * 1.5);
+    cam.rotation.set(-0.05, Math.sin(t * 0.15) * 0.08 * 0, 0);
+    cam.lookAt(0, 2.6, -4);
+  }
+  orbs.forEach((o, i) => { o.position.y = orbDefs[i][3] + Math.sin(t * 2 + i) * 0.25; });
+  if (dyn) { dyn.setPosition(orbs[0].position.x, orbs[0].position.y, orbs[0].position.z); }
+  gfx.update(dt);
+  gfx.render(dt);
+  if (now - shown > 250) {
+    shown = now;
+    const s = gfx.stats;
+    document.getElementById('hud').textContent =
+      `tier ${gfx.tier} (${gfx.setting}) scale ${gfx.quality.cfg.renderScale.toFixed(2)} bloom ${gfx.quality.cfg.bloom ? 'on' : 'off'} shadows ${gfx.quality.cfg.shadows ? 'on' : 'off'}\n` +
+      `fps ${s.fps.toFixed(0)}  frame ${s.frameMs.toFixed(1)}ms  cpu ${s.renderMs.toFixed(1)}ms\n` +
+      `calls ${s.drawCalls}  tris ${s.triangles}  passes ${s.passes}  buf ${gfx._pw}x${gfx._ph}  lights free ${gfx.lights.free}`;
+  }
+}
+const btns = document.getElementById('btns');
+const add = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = fn; btns.appendChild(b); };
+['auto', 'low', 'med', 'high'].forEach((q, i) => { add(q + ' [' + (i + 1) + ']', () => gfx.setQuality(q)); });
+add('shake', () => gfx.fx.shake(0.8, 0.6));
+add('kick', () => gfx.fx.kick(8));
+add('chroma', () => gfx.fx.chroma(1));
+add('flash', () => gfx.fx.flash(0xffe0a0, 0.8));
+add('hit', () => { gfx.fx.flash(0xff2030, 0.5); gfx.fx.chroma(0.9); gfx.fx.shake(0.6, 0.4); });
+let low = 0; add('lowHp', () => { low = low ? 0 : 0.9; gfx.fx.lowHp(low); });
+let dm = false; add('draw', () => { dm = !dm; gfx.fx.drawMode(dm); });
+addEventListener('keydown', (e) => { const i = '1234'.indexOf(e.key); if (i >= 0) gfx.setQuality(['auto', 'low', 'med', 'high'][i]); });
+
+await gfx.warmup();
+console.log('warmup done');
+// ?fx=flash,chroma,lowhp,draw,shake,kick,hit applies effects after warm-up (for screenshots)
+for (const name of (params.get('fx') || '').split(',')) {
+  if (name === 'flash') gfx.fx.flash(0xffe0a0, 0.55);
+  else if (name === 'chroma') gfx.fx.chroma(1);
+  else if (name === 'lowhp') gfx.fx.lowHp(0.9);
+  else if (name === 'draw') gfx.fx.drawMode(true);
+  else if (name === 'shake') gfx.fx.shake(1, 4);
+  else if (name === 'kick') gfx.fx.kick(10);
+  else if (name === 'hit') { gfx.fx.flash(0xff2030, 0.6); gfx.fx.chroma(1); }
+}
+window.__sustain = (params.get('fx') || '').includes('lowhp') || (params.get('fx') || '').includes('draw');
+window.__ready = true;
+requestAnimationFrame(frame);
+</script>
+</body></html>
