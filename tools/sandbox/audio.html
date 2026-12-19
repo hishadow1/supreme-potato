@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>audio sandbox</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<script type="importmap">{"imports":{"three":"../../vendor/three.module.js","three/addons/":"../../vendor/addons/"}}</script>
+<style>
+html,body{margin:0;background:#120d2a;font:12px/1.4 ui-monospace,Menlo,monospace;color:#fde9c3}
+main{padding:10px 12px 40px;max-width:1200px}
+h1{font-size:16px;margin:0 0 6px;color:#f2c46d}
+h2{font-size:12px;margin:14px 0 4px;color:#f2c46d;text-transform:uppercase;letter-spacing:.08em}
+.row{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+button{background:#3a2a6a;color:#fde9c3;border:1px solid #f2c46d;border-radius:5px;padding:4px 8px;font:inherit;cursor:pointer}
+button:hover{background:#4d3a8a}
+button.on{background:#7a4a1a}
+label{display:inline-flex;gap:6px;align-items:center;margin-right:12px}
+input[type=range]{width:120px}
+#stats{position:sticky;top:0;background:rgba(10,6,30,.92);padding:6px 8px;border-radius:6px;white-space:pre;border:1px solid #3a2a6a}
+#log{white-space:pre-wrap;background:rgba(10,6,30,.6);padding:6px 8px;border-radius:6px;max-height:300px;overflow:auto}
+</style></head>
+<body><main>
+<h1>RUNE DUEL · audio sandbox</h1>
+<div id="stats">click anywhere to unlock audio…</div>
+
+<h2>Music</h2>
+<div class="row" id="music"></div>
+<div class="row" style="margin-top:6px">
+  <label>intensity <input id="intensity" type="range" min="0" max="1" step="0.01" value="0"><span id="intensityV">0</span></label>
+  <label>heartbeat <input id="heart" type="range" min="0" max="1" step="0.01" value="0"><span id="heartV">0</span></label>
+</div>
+
+<h2>Mix (emits settings:changed)</h2>
+<div class="row">
+  <label>master <input data-key="masterVolume" type="range" min="0" max="1" step="0.01"></label>
+  <label>music <input data-key="musicVolume" type="range" min="0" max="1" step="0.01"></label>
+  <label>sfx <input data-key="sfxVolume" type="range" min="0" max="1" step="0.01"></label>
+  <label><input id="muted" type="checkbox"> muted</label>
+</div>
+
+<h2>Spatial position for one-shots (listener at origin)</h2>
+<div class="row" id="where"></div>
+<div class="row" style="margin-top:6px"><label>listener yaw <input id="yaw" type="range" min="-3.14" max="3.14" step="0.01" value="0"><span id="yawV">0</span></label></div>
+
+<h2>One-shots · audio.play(name)</h2>
+<div class="row" id="oneshots"></div>
+
+<h2>Sim events (bus 'sim'; local player id = "me", enemy = "foe")</h2>
+<div class="row" id="sim"></div>
+
+<h2>Other bus events</h2>
+<div class="row" id="busev"></div>
+
+<h2>Self-test</h2>
+<div class="row"><button id="selftest">run self-test</button></div>
+<div id="log"></div>
+</main>
+<script type="module">
+import { EventBus } from '../../js/core/bus.js';
+import { Profile } from '../../js/core/storage.js';
+import { AudioEngine, SOUND_NAMES } from '../../js/audio/audio.js';
+
+const $ = (id) => document.getElementById(id);
+const bus = new EventBus();
+Profile.load();
+let audio = new AudioEngine(bus, Profile);
+window.audio = audio; window.bus = bus;
+
+const ME = 'me', FOE = 'foe';
+audio.setLocalId(ME);
+audio.setListener(0, 1.6, 0, 0);
+audio.music('menu');
+
+function btn(parent, label, fn) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.addEventListener('click', () => { audio.unlock(); fn(b); });
+  $(parent).appendChild(b);
+  return b;
+}
+const log = (s) => { $('log').textContent += s + '\n'; $('log').scrollTop = 1e9; };
+
+// --- music ---
+for (const m of ['menu', 'tutorial', 'battle', 'victory', 'defeat', 'off']) btn('music', m, () => audio.music(m));
+$('intensity').addEventListener('input', (e) => { audio.setIntensity(+e.target.value); $('intensityV').textContent = e.target.value; });
+$('heart').addEventListener('input', (e) => { audio.heartbeat(+e.target.value); $('heartV').textContent = e.target.value; });
+
+// --- mix ---
+for (const el of document.querySelectorAll('input[data-key]')) {
+  el.value = Profile.settings[el.dataset.key];
+  el.addEventListener('input', () => setSetting(el.dataset.key, +el.value));
+}
+$('muted').checked = Profile.settings.muted;
+$('muted').addEventListener('change', (e) => setSetting('muted', e.target.checked));
+function setSetting(key, value) {
+  Profile.setSetting(key, value);
+  bus.emit('settings:changed', { key, value, settings: Profile.settings });
+}
+
+// --- spatial ---
+const WHERE = { centre: null, front: [0, 1, -8], left: [-8, 1, 0], right: [8, 1, 0], behind: [0, 1, 8], far: [0, 1, -45] };
+let where = null;
+const whereBtns = [];
+for (const [k, v] of Object.entries(WHERE)) {
+  const b = btn('where', k, (b) => { where = v; for (const o of whereBtns) o.classList.toggle('on', o === b); });
+  whereBtns.push(b);
+  if (k === 'centre') b.classList.add('on');
+}
+$('yaw').addEventListener('input', (e) => { audio.setListener(0, 1.6, 0, +e.target.value); $('yawV').textContent = e.target.value; });
+const at = () => (where ? { x: where[0], y: where[1], z: where[2] } : undefined);
+
+// --- one-shots ---
+for (const n of SOUND_NAMES) btn('oneshots', n, () => audio.play(n, at()));
+
+// --- sim events ---
+let nid = 1;
+const P = () => (where ? { x: where[0], y: where[1], z: where[2] } : { x: 0.3, y: 1.3, z: -0.5 });
+const sim = (ev) => bus.emit('sim', ev);
+const pidFor = () => (where ? FOE : ME);
+const SIM = {
+  'cast (all 11)': () => {
+    const ids = ['fireball', 'heal', 'shield', 'icewall', 'lightning', 'blink', 'meteor', 'lifedrain', 'poisonnova', 'windpush', 'mirror'];
+    ids.forEach((spellId, i) => setTimeout(() => sim({ type: 'cast', pid: pidFor(), spellId, ...P(), ax: 0, ay: 1, az: -20 }), i * 900));
+  },
+  'fireball flight → hit': () => {
+    const id = nid++, p = P();
+    sim({ type: 'cast', pid: pidFor(), spellId: 'fireball', ...p, ax: 0, ay: 1, az: -30 });
+    sim({ type: 'proj', id, spellId: 'fireball', ownerId: pidFor(), ...p, vx: 30, vy: 0, vz: -10 });
+    setTimeout(() => { sim({ type: 'projEnd', id, spellId: 'fireball', ownerId: pidFor(), x: 24, y: 1, z: -8, reason: 'hit', targetId: FOE }); sim({ type: 'explode', spellId: 'fireball', ownerId: pidFor(), x: 24, y: 1, z: -8, r: 2 }); }, 800);
+  },
+  'damage me': () => sim({ type: 'damage', targetId: ME, sourceId: FOE, spellId: 'fireball', amount: 20, absorbed: 0, hp: 60, x: 0, y: 1, z: 0, dot: false }),
+  'damage foe (hitmarker)': () => sim({ type: 'damage', targetId: FOE, sourceId: ME, spellId: 'fireball', amount: 20, absorbed: 0, hp: 60, ...P(), dot: false }),
+  'blocked': () => sim({ type: 'damage', targetId: ME, sourceId: FOE, spellId: 'fireball', amount: 0, absorbed: 20, hp: 60, x: 0, y: 1, z: 0, dot: false }),
+  'burn tick': () => sim({ type: 'damage', targetId: ME, sourceId: FOE, spellId: 'fireball', amount: 4, absorbed: 0, hp: 50, x: 0, y: 1, z: 0, dot: true }),
+  'poison tick': () => sim({ type: 'damage', targetId: ME, sourceId: FOE, spellId: 'poisonnova', amount: 3, absorbed: 0, hp: 50, x: 0, y: 1, z: 0, dot: true }),
+  'low hp (auto heartbeat)': () => sim({ type: 'damage', targetId: ME, sourceId: FOE, spellId: 'fireball', amount: 20, absorbed: 0, hp: 15, x: 0, y: 1, z: 0, dot: false }),
+  'heal me': () => sim({ type: 'heal', targetId: ME, sourceId: ME, spellId: 'heal', amount: 30, hp: 90, hot: false }),
+  'shield up 3s': () => sim({ type: 'shieldUp', pid: pidFor(), absorb: 40, duration: 3 }),
+  'shield hit': () => sim({ type: 'shieldHit', pid: pidFor(), amount: 10, ...P() }),
+  'shield break': () => sim({ type: 'shieldDown', pid: pidFor(), broken: true }),
+  'reflect up / ping / down': () => {
+    sim({ type: 'reflectUp', pid: pidFor(), duration: 2.5 });
+    setTimeout(() => sim({ type: 'reflect', pid: pidFor(), projId: 999, spellId: 'fireball', ...P() }), 900);
+    setTimeout(() => sim({ type: 'reflectDown', pid: pidFor() }), 2500);
+  },
+  'ice wall up / hit / break': () => {
+    const id = nid++, p = where ? { x: where[0], z: where[2] } : { x: 0, z: -4 };
+    sim({ type: 'wallUp', id, ownerId: ME, ...p, rot: 0, hw: 2, hd: 0.3, h: 2.4, life: 6 });
+    setTimeout(() => sim({ type: 'wallHit', id, x: p.x, y: 1, z: p.z, amount: 10 }), 700);
+    setTimeout(() => sim({ type: 'wallDown', id, broken: true }), 1500);
+  },
+  'lightning': () => sim({ type: 'lightning', pid: ME, targetId: FOE, x: 0.3, y: 1.3, z: -0.5, tx: where ? where[0] : 0, ty: 1, tz: where ? where[2] : -20 }),
+  'blink': () => sim({ type: 'blink', pid: pidFor(), fx: 0, fy: 0, fz: 0, tx: where ? where[0] : 0, ty: 0, tz: where ? where[2] : -9 }),
+  'meteor warn → impact': () => {
+    const id = nid++, p = where ? { x: where[0], z: where[2] } : { x: 0, z: -6 };
+    sim({ type: 'meteorWarn', id, ownerId: FOE, ...p, r: 4, delay: 1.4 });
+    setTimeout(() => sim({ type: 'meteorImpact', id, ownerId: FOE, ...p, r: 4 }), 1400);
+  },
+  'life drain beam 2.5s': () => {
+    const id = nid++;
+    sim({ type: 'beamStart', id, pid: ME, targetId: FOE, spellId: 'lifedrain' });
+    setTimeout(() => sim({ type: 'beamEnd', id }), 2500);
+  },
+  'poison nova': () => sim({ type: 'nova', pid: pidFor(), spellId: 'poisonnova', ...P(), r: 6 }),
+  'gust + knockback': () => { sim({ type: 'gust', pid: pidFor(), ...P(), dx: 0, dz: -1, range: 8, angle: 1 }); setTimeout(() => sim({ type: 'knockback', pid: FOE, sourceId: ME, vx: 0, vy: 4, vz: -10 }), 120); },
+  'deflect': () => sim({ type: 'projEnd', id: 0, spellId: 'fireball', ownerId: FOE, ...P(), reason: 'deflect', targetId: null }),
+  'fizzle (foe)': () => sim({ type: 'fizzle', pid: FOE, ...P() }),
+  'kill foe': () => sim({ type: 'death', pid: FOE, killerId: ME, spellId: 'fireball' }),
+  'I die': () => sim({ type: 'death', pid: ME, killerId: FOE, spellId: 'fireball' }),
+  'respawn': () => sim({ type: 'respawn', pid: pidFor(), ...P() }),
+  'round countdown → fight': () => { sim({ type: 'round', state: 'countdown', round: 1, t: 3, winner: null, wins: {} }); setTimeout(() => sim({ type: 'round', state: 'fight', round: 1, t: 0, winner: null, wins: {} }), 3000); },
+  'round end': () => sim({ type: 'round', state: 'roundEnd', round: 1, t: 0, winner: ME, wins: { me: 1 } }),
+};
+for (const [k, fn] of Object.entries(SIM)) btn('sim', k, fn);
+
+const BUS = {
+  'spell:recognized': () => bus.emit('spell:recognized', { rune: 'circle', spellId: 'fireball', score: 0.9, top: [] }),
+  'spell:fizzle': () => bus.emit('spell:fizzle', { reason: 'unknown', top: [] }),
+  'spell:discovered': () => bus.emit('spell:discovered', { spellId: 'meteor' }),
+  'spell:hint': () => bus.emit('spell:hint', { text: 'hint' }),
+  'draw:begin': () => bus.emit('draw:begin', {}),
+  'draw:end': () => bus.emit('draw:end', {}),
+  'ui:click': () => bus.emit('ui:click', {}),
+  'ui:hover': () => bus.emit('ui:hover', {}),
+  'game:start bots': () => bus.emit('game:start', { mode: 'bots' }),
+  'game:start tutorial': () => bus.emit('game:start', { mode: 'tutorial' }),
+  'game:end victory': () => bus.emit('game:end', { mode: 'bots', victory: true, stats: {} }),
+  'game:end defeat': () => bus.emit('game:end', { mode: 'bots', victory: false, stats: {} }),
+  'game:exit': () => bus.emit('game:exit', {}),
+};
+for (const [k, fn] of Object.entries(BUS)) btn('busev', k, fn);
+
+setInterval(() => {
+  if (!audio) return;
+  const s = audio.stats();
+  $('stats').textContent = `ctx ${s.state} · music ${s.music} · intensity ${s.intensity.toFixed(2)} · voices ${s.voices} · channels ${s.channelsBusy} · loops ${s.loops} · nodes sfx ${s.sfxNodes} music ${s.musicNodes} (persistent ${s.persistentNodes})`;
+}, 200);
+
+// ------------------------------------------------------------------------------------------ self-test
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitIdle(maxMs, musicToo) {
+  const t0 = performance.now();
+  while (performance.now() - t0 < maxMs) {
+    const s = audio.stats();
+    if (s.sfxNodes === 0 && s.loops === 0 && (!musicToo || s.musicNodes === 0) && (!musicToo || s.voices === 0)) return true;
+    await sleep(100);
+  }
+  return false;
+}
+
+async function runSelfTest() {
+  const R = { ok: true, failures: [], peaks: {}, silent: [] };
+  const fail = (m) => { R.ok = false; R.failures.push(m); log('FAIL ' + m); };
+  const ctxOf = () => audio.ctx;
+  // the engine arms itself on the first user gesture
+  R.stateBeforeGesture = audio.stats().state;
+  window.dispatchEvent(new Event('pointerdown'));
+  for (let i = 0; i < 50 && audio.stats().state !== 'running'; i++) await sleep(50);
+  await sleep(200);
+  R.stateAfterGesture = audio.stats().state;
+  if (audio.stats().state !== 'running') { fail('gesture did not unlock: ' + audio.stats().state); return R; }
+  const ctx = ctxOf();
+
+  // meters on the final output: overall peak + per-channel for pan checks
+  const an = ctx.createAnalyser(); an.fftSize = 2048;
+  const split = ctx.createChannelSplitter(2), anL = ctx.createAnalyser(), anR = ctx.createAnalyser();
+  anL.fftSize = anR.fftSize = 2048;
+  audio.output.connect(an); audio.output.connect(split); split.connect(anL, 0); split.connect(anR, 1);
+  const buf = new Float32Array(2048);
+  const peakOf = (a) => { a.getFloatTimeDomainData(buf); let m = 0; for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > m) m = v; } return m; };
+  const rmsOf = (a) => { a.getFloatTimeDomainData(buf); let s = 0; for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i]; return Math.sqrt(s / buf.length); };
+  async function measure(ms, a = an) { let m = 0; const t0 = performance.now(); while (performance.now() - t0 < ms) { m = Math.max(m, peakOf(a)); await sleep(15); } return m; }
+
+  audio.music('off');
+  await waitIdle(6000, true);
+  const base = audio.stats();
+  R.baseline = base;
+  log('baseline ' + JSON.stringify(base));
+  if (base.sfxNodes !== 0 || base.musicNodes !== 0) fail('baseline transient nodes not zero');
+
+  // 1) every one-shot produces sound and cleans up
+  for (const n of SOUND_NAMES) {
+    audio.play(n);
+    const p = await measure(n === 'victory' || n === 'defeat' || n === 'discover' ? 900 : 450);
+    R.peaks[n] = +p.toFixed(3);
+    if (p < 0.005) R.silent.push(n);
+  }
+  if (R.silent.length) fail('silent sounds: ' + R.silent.join(','));
+  log('peaks ' + JSON.stringify(R.peaks));
+
+  // 2) panning: right source louder in R, left louder in L
+  audio.setListener(0, 1.6, 0, 0);
+  await waitIdle(4000);
+  const pan = async (x) => { audio.play('impact:meteor', { x, y: 1, z: 0 }); let l = 0, r = 0; const t0 = performance.now(); while (performance.now() - t0 < 500) { l = Math.max(l, rmsOf(anL)); r = Math.max(r, rmsOf(anR)); await sleep(15); } await sleep(300); return { l: +l.toFixed(4), r: +r.toFixed(4) }; };
+  R.panRight = await pan(10);
+  await sleep(1400);
+  R.panLeft = await pan(-10);
+  if (!(R.panRight.r > R.panRight.l * 1.5)) fail('right pan not louder on the right ' + JSON.stringify(R.panRight));
+  if (!(R.panLeft.l > R.panLeft.r * 1.5)) fail('left pan not louder on the left ' + JSON.stringify(R.panLeft));
+  // listener turned 180° flips the image
+  audio.setListener(0, 1.6, 0, Math.PI);
+  await sleep(1400);
+  R.panRightTurned = await pan(10);
+  if (!(R.panRightTurned.l > R.panRightTurned.r * 1.5)) fail('yaw not applied to panning ' + JSON.stringify(R.panRightTurned));
+  audio.setListener(0, 1.6, 0, 0);
+
+  // 3) every sim + bus event handler runs
+  for (const fn of Object.values(SIM)) fn();
+  for (const fn of Object.values(BUS)) { if (!fn.toString().includes('game:')) fn(); }
+  bus.emit('draw:begin', {});
+  await sleep(600);
+  R.loopsDuringDraw = audio.stats().loops;
+  if (R.loopsDuringDraw < 1) fail('draw shimmer loop did not start');
+  bus.emit('draw:end', {});
+  bus.emit('game:start', { mode: 'bots' });
+  audio.setLocalId(ME);
+  sim({ type: 'shieldUp', pid: ME, absorb: 40, duration: 3 });
+  sim({ type: 'beamStart', id: 777, pid: FOE, targetId: ME, spellId: 'lifedrain' });
+  await sleep(300);
+  R.loopsMid = audio.stats().loops;
+  if (R.loopsMid < 2) fail('shield/beam loops not running: ' + R.loopsMid);
+  sim({ type: 'shieldDown', pid: ME, broken: false });
+  sim({ type: 'beamEnd', id: 777 });
+  for (let i = 0; i < 12; i++) sim({ type: 'damage', targetId: FOE, sourceId: ME, spellId: 'fireball', amount: 20, absorbed: 0, hp: 50, x: 5, y: 1, z: -5, dot: false });
+  R.intensityAfterCombat = +audio.intensity.toFixed(2);
+  if (R.intensityAfterCombat < 0.5) fail('combat intensity did not rise: ' + R.intensityAfterCombat);
+  await sleep(5500);   // let sim-event timers (reflect, walls, meteor, beams, countdown) finish
+
+  // 4) stress: 3000 random triggers in ~3 s; channel pool must cap voices
+  let maxBusy = 0, maxVoices = 0;
+  for (let i = 0; i < 60; i++) {
+    for (let j = 0; j < 50; j++) {
+      const n = SOUND_NAMES[(Math.random() * SOUND_NAMES.length) | 0];
+      if (n === 'victory' || n === 'defeat' || n === 'menu') continue;
+      audio.play(n, Math.random() < 0.6 ? { x: Math.random() * 60 - 30, y: 1, z: Math.random() * 60 - 30, volume: Math.random() } : undefined);
+    }
+    for (let j = 0; j < 4; j++) {
+      const id = nid++;
+      sim({ type: 'proj', id, spellId: 'fireball', ownerId: FOE, x: 0, y: 1, z: -20, vx: 0, vy: 0, vz: 20 });
+      if (j & 1) sim({ type: 'projEnd', id, spellId: 'fireball', ownerId: FOE, x: 0, y: 1, z: -2, reason: 'hit', targetId: ME });
+    }
+    const s = audio.stats();
+    maxBusy = Math.max(maxBusy, s.channelsBusy);
+    maxVoices = Math.max(maxVoices, s.voices);
+    await sleep(50);
+  }
+  R.stress = { maxChannelsBusy: maxBusy, maxVoices, loopsAfter: audio.stats().loops };
+  log('stress ' + JSON.stringify(R.stress));
+  if (maxBusy > 28) fail('channel cap exceeded: ' + maxBusy);
+
+  // 5) music: every song plays, battle layers respond to intensity
+  const songPeaks = {};
+  for (const m of ['menu', 'tutorial', 'battle', 'victory', 'defeat']) {
+    audio.music(m);
+    if (m === 'battle') {
+      await sleep(3000);
+      songPeaks['battle@intensity0'] = +(await measure(1600)).toFixed(3);
+      audio.setIntensity(1);
+    }
+    await sleep(m === 'victory' || m === 'defeat' ? 4200 : 2600);
+    songPeaks[m === 'battle' ? 'battle@intensity1' : m] = +(await measure(m === 'battle' ? 1600 : 800)).toFixed(3);
+    audio.setIntensity(0);
+  }
+  R.songPeaks = songPeaks;
+  R.musicNodesWhilePlaying = audio.stats().musicNodes;
+  for (const [m, p] of Object.entries(songPeaks)) if (p < 0.005) fail('song silent: ' + m);
+  if (!(songPeaks['battle@intensity1'] > songPeaks['battle@intensity0'] * 1.2)) fail('battle layers did not swell with intensity');
+  log('songs ' + JSON.stringify(songPeaks));
+
+  // 6) mute via settings:changed silences the output
+  setSetting('muted', true);
+  await sleep(300);
+  audio.play('impact:meteor');
+  R.mutedPeak = +(await measure(400)).toFixed(4);
+  setSetting('muted', false);
+  if (R.mutedPeak > 0.002) fail('mute did not silence: ' + R.mutedPeak);
+
+  // 7) everything returns to the baseline once idle
+  audio.music('off');
+  bus.emit('game:exit', {});
+  audio.music('off');
+  const idle = await waitIdle(12000, true);
+  R.after = audio.stats();
+  log('after ' + JSON.stringify(R.after));
+  if (!idle || R.after.sfxNodes !== base.sfxNodes || R.after.musicNodes !== base.musicNodes || R.after.voices !== base.voices || R.after.loops !== 0) fail('nodes did not return to baseline');
+
+  // 8) page hidden suspends, visible resumes
+  audio._setHidden(true);
+  await sleep(300);
+  R.hiddenState = ctx.state;
+  audio._setHidden(false);
+  await sleep(300);
+  R.visibleState = ctx.state;
+  if (R.hiddenState !== 'suspended' || R.visibleState !== 'running') fail(`visibility handling: ${R.hiddenState}/${R.visibleState}`);
+
+  // 9) dispose removes every bus listener and closes the context
+  const before = bus.listenerCount();
+  audio.dispose();
+  await sleep(200);
+  R.listenersBefore = before;
+  R.listenersAfter = bus.listenerCount();
+  R.closedState = ctx.state;
+  if (R.listenersAfter !== 0) fail('listeners left after dispose: ' + R.listenersAfter);
+  if (ctx.state !== 'closed') fail('context not closed: ' + ctx.state);
+  bus.emit('sim', { type: 'cast', pid: ME, spellId: 'fireball', x: 0, y: 1, z: 0 });
+  audio.play('click');
+
+  // re-create so the page stays usable
+  audio = new AudioEngine(bus, Profile);
+  window.audio = audio;
+  audio.setLocalId(ME);
+  audio.setListener(0, 1.6, 0, 0);
+  log(R.ok ? 'SELF-TEST PASSED' : 'SELF-TEST FAILED');
+  return R;
+}
+window.runSelfTest = runSelfTest;
+$('selftest').addEventListener('click', () => runSelfTest().then((r) => { window.__selftest = r; }));
+if (new URLSearchParams(location.search).has('selftest')) window.__selftest = runSelfTest();
+</script>
+</body></html>
