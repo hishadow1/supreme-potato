@@ -330,7 +330,8 @@ async function testNetClient(url, base) {
   }
   const meA = wa.players.get(na.id);
   const travelled = posStart ? Math.hypot(meA.x - posStart.x, meA.z - posStart.z) : 0;
-  check('client: mirror world populated from snapshots', wa.players.size === 2 && wb.players.size === 2);
+  const expected = na.match.players.length;
+  check('client: mirror world populated from snapshots', expected >= 2 && wa.players.size === expected && wb.players.size === expected, `${wa.players.size}/${expected} players`);
   check('client: local player predicted forward', travelled > 3, `${travelled.toFixed(2)} m`);
   check('client: remote view lags by interpolation delay only', errMax < 6.2 * (TICK.INTERP_DELAY + 0.25) + 0.5, `max gap ${errMax.toFixed(2)} m`);
   await sleep(200);
