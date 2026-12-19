@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Rune Duel · gesture sandbox</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0c0a1f; color: #f3e6c4; font: 14px Georgia, 'Times New Roman', serif; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #stage { position: fixed; inset: 0; background:
+      radial-gradient(ellipse at 50% 120%, #3b2468 0%, rgba(59,36,104,0) 60%),
+      radial-gradient(ellipse at 20% 10%, #1d2a5e 0%, rgba(29,42,94,0) 55%),
+      linear-gradient(#0b0820, #150f33 70%, #211348); cursor: crosshair; }
+  #gesture-canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; }
+  .panel { position: fixed; background: rgba(24, 16, 52, .82); border: 1px solid rgba(255, 214, 140, .45); border-radius: 12px; padding: 10px 12px; box-shadow: 0 4px 24px rgba(0,0,0,.45); }
+  #runes { left: 10px; top: 10px; width: 300px; }
+  #runes h3, #guess h3 { margin: 0 0 8px; font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: #ffd98a; font-weight: 600; }
+  #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .cell { background: rgba(8, 5, 24, .6); border: 1px solid rgba(255,255,255,.12); border-radius: 8px; text-align: center; padding: 2px 0 4px; cursor: pointer; }
+  .cell:hover { border-color: #ffd98a; }
+  .cell canvas { width: 64px; height: 64px; display: block; margin: 0 auto; }
+  .cell span { font-size: 11px; opacity: .85; }
+  #guess { right: 10px; top: 10px; width: 250px; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+  .row b { width: 78px; font-weight: 600; }
+  .bar { flex: 1; height: 8px; background: rgba(255,255,255,.12); border-radius: 4px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #7a4dff, #5ff0ff); transition: width .08s; }
+  .bar.ok i { background: linear-gradient(90deg, #ffb347, #ffe27a); }
+  .row em { width: 38px; text-align: right; font-style: normal; font-size: 12px; }
+  #verdict { margin-top: 8px; font-size: 15px; min-height: 20px; }
+  #hint { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); opacity: .75; font-size: 13px; text-align: center; pointer-events: none; }
+  #bar { position: fixed; left: 10px; bottom: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
+  button { font: inherit; color: #2a1650; background: linear-gradient(#ffe9ae, #f1b552); border: 0; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<canvas id="gesture-canvas"></canvas>
+<div class="panel" id="runes"><h3>Rune diagrams</h3><div id="grid"></div></div>
+<div class="panel" id="guess"><h3>Recognizer</h3><div id="rows"></div><div id="verdict">Draw a rune with the mouse</div></div>
+<div id="bar"><button id="stopGhost">Stop ghost</button><button id="clear">Clear</button></div>
+<div id="hint">Hold the mouse to draw (several strokes allowed), pause ~0.7 s or press Enter to cast</div>
+<script type="module">
+import { GestureOverlay } from '../../js/gesture/overlay.js';
+import { Recognizer } from '../../js/gesture/recognizer.js';
+import { RUNE_IDS, drawRuneDiagram, runeGuidePath } from '../../js/gesture/templates.js';
+import { DRAW } from '../../shared/constants.js';
+
+const INFO = {
+  circle: ['Fireball', '#ff8a3d'], plus: ['Heal', '#6dff9c'], line: ['Shield', '#6fc8ff'], zigzag: ['Ice Wall', '#9fe8ff'],
+  lightning: ['Lightning Bolt', '#fff27a'], arrow: ['Blink', '#c9a0ff'], triangle: ['Meteor', '#ff5a3c'], spiral: ['Life Drain', '#ff4f8b'],
+  star: ['Poison Nova', '#9bff4d'], swirl: ['Wind Push', '#8affd9'], v: ['Mirror Reflect', '#e6f0ff'],
+};
+const bus = { on() { return () => {}; }, emit() {} };
+const canvas = document.getElementById('gesture-canvas');
+const overlay = new GestureOverlay(canvas, bus);
+const recognizer = new Recognizer();
+const stage = document.getElementById('stage');
+const rows = document.getElementById('rows');
+const verdict = document.getElementById('verdict');
+const rowEls = [];
+for (let i = 0; i < 3; i++) {
+  const r = document.createElement('div'); r.className = 'row';
+  r.innerHTML = '<b>-</b><div class="bar"><i></i></div><em>0%</em>';
+  rows.appendChild(r); rowEls.push(r);
+}
+
+function showGuess(res) {
+  for (let i = 0; i < 3; i++) {
+    const t = res.top[i], el = rowEls[i];
+    el.querySelector('b').textContent = t ? INFO[t.rune][0] : '-';
+    el.querySelector('i').style.width = t ? Math.round(t.score * 100) + '%' : '0';
+    el.querySelector('em').textContent = t ? Math.round(t.score * 100) + '%' : '';
+    el.querySelector('.bar').classList.toggle('ok', !!t && t.score >= DRAW.CONFIDENCE && i === 0);
+  }
+  verdict.textContent = res.tooShort ? 'Too short - ignored' : (res.rune ? `Cast: ${INFO[res.rune][0]} (${Math.round(res.score * 100)}%)` : `Fizzle (${Math.round(res.score * 100)}% < ${DRAW.CONFIDENCE * 100}%)`);
+}
+
+// ---- cast flow (mirrors main.js) ----
+let idleTimer = 0;
+function cast() {
+  clearTimeout(idleTimer);
+  if (!overlay.active) return;
+  const strokes = overlay.finish();
+  const res = recognizer.recognize(strokes);
+  showGuess(res);
+  if (res.tooShort) return;
+  if (res.rune) overlay.showResult({ rune: res.rune, name: INFO[res.rune][0], colorHex: INFO[res.rune][1], ok: true });
+  else overlay.showResult({ rune: res.top[0] && res.top[0].score > 0.35 ? res.top[0].rune : null, name: 'Fizzle', colorHex: '#9aa0aa', ok: false });
+  window.__last = res;
+}
+let down = false;
+stage.addEventListener('pointerdown', (e) => {
+  if (e.button > 2) return;
+  stage.setPointerCapture(e.pointerId);
+  clearTimeout(idleTimer);
+  overlay.stopGhost();
+  down = true; overlay.begin(e.clientX, e.clientY);
+});
+stage.addEventListener('pointermove', (e) => { if (down) overlay.addPoint(e.clientX, e.clientY); });
+const up = () => { if (!down) return; down = false; overlay.endStroke(); idleTimer = setTimeout(cast, 700); };
+stage.addEventListener('pointerup', up);
+stage.addEventListener('pointercancel', up);
+window.addEventListener('keydown', (e) => { if (e.key === 'Enter') cast(); if (e.key === 'Escape') overlay.cancel(); });
+document.getElementById('stopGhost').onclick = () => overlay.stopGhost();
+document.getElementById('clear').onclick = () => { overlay.cancel(); overlay.stopGhost(); };
+
+// ---- diagram grid ----
+const grid = document.getElementById('grid');
+const cells = [];
+for (const r of RUNE_IDS) {
+  const cell = document.createElement('div'); cell.className = 'cell';
+  const cv = document.createElement('canvas'); cv.width = 128; cv.height = 128;
+  const label = document.createElement('span'); label.textContent = INFO[r][0];
+  cell.append(cv, label); grid.appendChild(cell);
+  cell.addEventListener('click', () => overlay.playGhost(r, INFO[r][1], { loop: true }));
+  let hover = false;
+  cell.addEventListener('pointerenter', () => { hover = true; });
+  cell.addEventListener('pointerleave', () => { hover = false; });
+  cells.push({ r, cv, ctx: cv.getContext('2d'), get hover() { return hover; } });
+}
+let anim = 0;
+function drawCells() {
+  anim += 0.016;
+  for (const c of cells) {
+    c.ctx.clearRect(0, 0, 128, 128);
+    const p = c.hover ? (anim * 0.6) % 1.25 : 1;
+    drawRuneDiagram(c.ctx, c.r, 0, 0, 128, { color: INFO[c.r][1], lineWidth: 5, progress: Math.min(1, p) });
+  }
+}
+drawCells();
+
+// ---- programmatic drawing for automated screenshots ----
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+async function demo(rune, { stopAt = 1, scale = 300, cx = innerWidth / 2, cy = innerHeight / 2, ms = 1100, finish = true } = {}) {
+  const strokes = runeGuidePath(rune);
+  let total = 0; for (const st of strokes) for (let i = 1; i < st.length; i++) total += Math.hypot(st[i].x - st[i - 1].x, st[i].y - st[i - 1].y);
+  let target = total * stopAt, done = 0;
+  overlay.stopGhost();
+  for (let s = 0; s < strokes.length && done < target; s++) {
+    const st = strokes[s];
+    for (let i = 1; i < st.length && done < target; i++) {
+      const d = Math.hypot(st[i].x - st[i - 1].x, st[i].y - st[i - 1].y);
+      const n = Math.max(2, Math.ceil(d * scale / 7));
+      for (let j = (i === 1 ? 0 : 1); j <= n && done < target; j++) {
+        const t = j / n;
+        const x = cx + (st[i - 1].x + (st[i].x - st[i - 1].x) * t - 0.5) * scale + (Math.random() - 0.5) * 2;
+        const y = cy + (st[i - 1].y + (st[i].y - st[i - 1].y) * t - 0.5) * scale + (Math.random() - 0.5) * 2;
+        if (i === 1 && j === 0) overlay.begin(x, y); else overlay.addPoint(x, y);
+        await sleep(ms / (total * scale / 7));
+      }
+      done += d;
+    }
+    if (done < target) overlay.endStroke();
+  }
+  if (finish) { overlay.endStroke(); cast(); }
+  return window.__last ? `${window.__last.rune} ${window.__last.score.toFixed(2)}` : 'n/a';
+}
+
+window.__sandbox = { overlay, recognizer, demo, cast, sleep, INFO };
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  overlay.update(dt);
+  drawCells();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
