@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>vfx sandbox</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<script type="importmap">{"imports":{"three":"../../vendor/three.module.js","three/addons/":"../../vendor/addons/"}}</script>
+<style>
+html,body{margin:0;height:100%;background:#120d2a;overflow:hidden;font:12px/1.4 ui-monospace,Menlo,monospace;color:#fde9c3}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;left:8px;top:8px;background:rgba(10,6,30,.55);padding:6px 8px;border-radius:6px;white-space:pre;pointer-events:none}
+#btns{position:fixed;left:8px;bottom:8px;display:flex;flex-wrap:wrap;gap:4px;max-width:96vw}
+button{background:#3a2a6a;color:#fde9c3;border:1px solid #f2c46d;border-radius:5px;padding:4px 8px;font:inherit;cursor:pointer}
+</style></head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">loading…</div>
+<div id="btns"></div>
+<script type="module">
+// VFX sandbox. URL params: ?spell=<id> freeze on one spell (re-cast every 5 s) | ?auto=0 no scripted casts
+// ?stress=1 30 projectiles + 10 players on all statuses | ?cam=fp first-person camera | ?tier=low|med|high
+import * as THREE from 'three';
+import { EventBus } from '../../js/core/bus.js';
+import { Profile } from '../../js/core/storage.js';
+import { Gfx } from '../../js/gfx/renderer.js';
+import { Vfx } from '../../js/vfx/vfx.js';
+import { FakeSim, makePlayer } from './vfx-fake-sim.js';
+
+const params = new URLSearchParams(location.search);
+const bus = new EventBus();
+Profile.load();
+if (params.get('tier')) Profile.settings.quality = params.get('tier');
+const gfx = new Gfx(document.getElementById('c'), bus, Profile);
+await gfx.init();
+const { scene, mats } = gfx;
+
+// ---- stand-in arena: grassy island disc, a few stone pillars for occlusion/readability
+const ground = new THREE.Mesh(new THREE.CylinderGeometry(24, 20, 2, 48), mats.toon({ color: 0x5f9a4a }));
+ground.position.y = -1; ground.receiveShadow = true; scene.add(ground);
+const stone = mats.toon({ color: 0x8d8aa6 });
+for (const [x, z, h] of [[-9, -10, 5], [10, -9, 4], [-12, 3, 3.2]]) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.1, h, 10), stone); m.position.set(x, h / 2, z); m.castShadow = true; scene.add(m);
+}
+
+// ---- fake world with stand-in capsule wizards
+const sim = new FakeSim(bus);
+const W = sim.world;
+const defs = [['p1', 0, 7, 0, 0x3b4cc0], ['p2', 0, -7, Math.PI, 0xb8433a], ['p3', -6, -2, Math.PI * 0.8, 0x2f8f6b], ['p4', 6, -2, -Math.PI * 0.8, 0x7a3fa6]];
+const bodies = new Map();
+for (const [id, x, z, yaw, col] of defs) {
+  W.players.set(id, makePlayer(id, x, z, yaw));
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.38, 1.0, 6, 12), mats.toon({ color: col })); body.position.y = 0.9; body.castShadow = true; g.add(body);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), mats.toon({ color: 0xe8b48f })); head.position.y = 1.65; g.add(head);
+  scene.add(g); bodies.set(id, g);
+}
+const fpMode = params.get('cam') === 'fp';
+if (fpMode) bodies.get('p1').visible = false;
+
+const vfx = new Vfx(gfx, bus);
+await vfx.init();
+const tmpV = new THREE.Vector3();
+vfx.setContext({
+  localId: 'p1',
+  getStaffTip: (pid, out) => { const p = W.players.get(pid); if (!p) return false; sim.tip(p, out); return true; },
+  getEyePos: (pid, out) => { const p = W.players.get(pid); if (!p) return false; out.set(p.x, p.y + 1.6, p.z); return true; },
+});
+vfx.setArena({
+  brazierTops: [{ x: 11.5, y: 1.3, z: 0 }, { x: -11.5, y: 1.3, z: 0 }, { x: 0, y: 1.3, z: 11.5 }, { x: 0, y: 1.3, z: -11.5 }],
+  lanternPositions: [{ x: 8, y: 3, z: -6 }, { x: -8, y: 3, z: -6 }],
+  crystalPositions: [{ x: 14, y: 0, z: 8, color: 0x7fd8ff }, { x: -15, y: 0, z: 7, color: 0xff8ad8 }, { x: -3, y: 0, z: -15, color: 0x7fd8ff }],
+});
+for (const [x, y, z] of [[11.5, 1.3, 0], [-11.5, 1.3, 0]]) gfx.lights.addStatic(0xffb35c, 1.4, 9, x, y, z);
+window.gfx = gfx; window.vfx = vfx; window.sim = sim; window.bus = bus;
+
+await gfx.warmup(vfx.getWarmupObjects());
+
+// ---- scripted spell cycle
+const ORDER = ['fireball', 'heal', 'shield', 'icewall', 'lightning', 'blink', 'meteor', 'lifedrain', 'poisonnova', 'windpush', 'mirror'];
+function play(spell) {
+  const p1 = W.players.get('p1'), p2 = W.players.get('p2');
+  p1.x = 0; p1.z = 7; p2.x = 0; p2.z = -7;
+  switch (spell) {
+    case 'shield': sim.cast('shield', 'p1', 'p2'); setTimeout(() => { sim.fireball('p2', 'p1'); setTimeout(() => sim.fireball('p2', 'p1'), 380); setTimeout(() => sim.fireball('p2', 'p1'), 760); }, 700); break;
+    case 'heal': p1.hp = 55; sim.cast('heal', 'p1', 'p2'); break;
+    case 'mirror': sim.cast('mirror', 'p1', 'p2'); break;
+    case 'icewall': sim.cast('icewall', 'p2', 'p1'); p2.yaw = 0; /* wall in front of p2 facing p1 */ setTimeout(() => { sim.fireball('p1', 'p2'); setTimeout(() => sim.fireball('p1', 'p2'), 500); }, 1000); break;
+    case 'blink': sim.cast('blink', 'p1', 'p2'); break;
+    case 'meteor': sim.cast('meteor', 'p1', 'p2'); break;
+    default: sim.cast(spell, 'p1', 'p2');
+  }
+}
+window.vfxTest = {
+  cast: play,
+  all() { ORDER.forEach((s, i) => setTimeout(() => play(s), i * 4200)); },
+  stats: () => vfx.stats,
+  discover: () => vfx.discoverBurst(0xffd36b),
+  fizzle: () => { const p = W.players.get('p1'); const t = sim.tip(p, {}); vfx.fizzle(t.x, t.y, t.z, 'p1'); },
+  stress() {
+    for (let i = 0; i < 30; i++) setTimeout(() => { const pr = sim.fireball(['p2', 'p3', 'p4'][i % 3], 'p1'); pr.vx += (Math.random() - 0.5) * 8; pr.vy += (Math.random() - 0.3) * 6; pr.life = 4; }, (i % 6) * 40);
+    for (const p of W.players.values()) { p.burnT = 60; p.poisonT = 60; p.slowT = 60; p.regenT = 60; p.shieldT = 60; p.shield = 40; p.reflectT = 60; }
+    sim.cast('poisonnova', 'p2', 'p1'); sim.cast('icewall', 'p2', 'p1'); sim.cast('meteor', 'p1', 'p2'); sim.cast('lifedrain', 'p3', 'p1'); sim.cast('lightning', 'p4', 'p1');
+  },
+};
+
+// ---- camera: director view (default) or first-person
+const cam = gfx.camera; gfx.baseFov = 52;
+function placeCamera(t) {
+  if (fpMode) {
+    const p = W.players.get('p1'); cam.position.set(p.x, 1.6, p.z); cam.rotation.set(-0.12, 0, 0); return;
+  }
+  cam.position.set(6.5, 2.8, 12.5); cam.lookAt(0, 1.3, -2.5);
+}
+const hud = document.getElementById('hud');
+const btns = document.getElementById('btns');
+for (const s of ORDER) { const b = document.createElement('button'); b.textContent = s; b.onclick = () => play(s); btns.appendChild(b); }
+for (const [n, f] of [['stress', () => window.vfxTest.stress()], ['discover', () => vfx.discoverBurst(0xffd36b)], ['fizzle', () => window.vfxTest.fizzle()]]) { const b = document.createElement('button'); b.textContent = n; b.onclick = f; btns.appendChild(b); }
+
+let last = performance.now(), time = 0, cycleT = 0, idx = 0, maxParticles = 0, maxDraw = 0;
+const only = params.get('spell');
+const auto = params.get('auto') !== '0';
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000); last = now; time += dt;
+  for (const [id, g] of bodies) { const p = W.players.get(id); g.position.set(p.x, p.y, p.z); g.rotation.y = p.yaw; g.position.y = 0.0; }
+  sim.step(dt);
+  placeCamera(time);
+  gfx.update(dt);
+  vfx.sync(W);
+  vfx.update(dt, time);
+  gfx.render(dt);
+  const s = vfx.stats; maxParticles = Math.max(maxParticles, s.particles); maxDraw = Math.max(maxDraw, gfx.stats.drawCalls);
+  if (auto) {
+    cycleT -= dt;
+    if (cycleT <= 0) { cycleT = only ? 5.0 : 4.2; play(only || ORDER[idx++ % ORDER.length]); }
+  }
+  hud.textContent = `particles ${s.particles}/${s.particleCap} (peak ${maxParticles})  ambient ${s.ambient}\nribbons ${s.ribbons}  decals ${s.decals}  vfx draws ${s.drawCalls}  scene draws ${gfx.stats.drawCalls} (peak ${maxDraw})\nfps ${gfx.stats.fps.toFixed(0)} frame ${gfx.stats.frameMs.toFixed(1)}ms  tier ${gfx.tier}  projectiles ${s.projectiles}`;
+}
+if (params.get('stress') === '1') setTimeout(() => window.vfxTest.stress(), 500);
+window.__vfxReady = true;
+requestAnimationFrame(frame);
+</script>
+</body></html>
